@@ -2,9 +2,6 @@ package com.example.service
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -16,185 +13,212 @@ import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import java.util.regex.Pattern
 
-// ═══════════════════════════════════════════════════════════════
-//  1. ডেটা মডেল
-// ═══════════════════════════════════════════════════════════════
+// ১. নম্বরের ডেটা মডেল (ট্যাগ ও স্ট্যাটাস সহ)
 data class PhoneItem(
     val number: String,
     var status: String = "Checking...",
     var tagType: TagType = TagType.PENDING,
     var description: String = ""
 ) {
-    enum class TagType { FRESH, TAKEN, PENDING, ERROR, UNKNOWN, AUTH }
+    enum class TagType {
+        FRESH, TAKEN, PENDING, ERROR, UNKNOWN, AUTH
+    }
 }
 
-// ═══════════════════════════════════════════════════════════════
-//  2. মূল চেকার (Python v2 এর লজিকের হুবহু পোর্ট)
-// ═══════════════════════════════════════════════════════════════
+// ২. মূল চেকার ও ম্যানেজার ক্লাস (fb_checker.py login/identify + GraphQL অনুযায়ী)
 object VirtualNumberChecker {
 
-    private const val GRAPHQL_URL  = "https://www.facebook.com/api/graphql/"
+    private const val GRAPHQL_URL = "https://www.facebook.com/api/graphql/"
     private const val IDENTIFY_URL = "https://www.facebook.com/login/identify/"
-    private const val UA =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-        "(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
 
-    // Fallback defaults (live fetch fail হলে এগুলো ব্যবহার হবে)
-    private const val DEFAULT_LSD    = "AdS-QY2mYrCcHP7sVf7ynTA6vTc"
-    private const val DEFAULT_CIPHER =
+    // Fallback defaults (live tokens fetched from IDENTIFY_URL override these)
+    private const val DEFAULT_LSD = "AdS-QY2mYrCcHP7sVf7ynTA6vTc"
+    private const val DEFAULT_CIPHER_TEXT =
         "AdAtB3O832KrYgWu2c7Jm2mNWOdAALA9wNFKJ_043RSsW27RSXXjhlBd0Cr8rGn-lIwgDuQU-" +
         "CNQILiqKbqFW0GZop7nLgDVhClntKlePmNpHzT4ESf47v-lTUCNV3L-ikw70LhayHi30trSUJq" +
         "k-Rvmaost-m0CTl60dFiIcbLNhGmQ8uggs-M1wfu04KQJvOQBDLwohSr7f_yRqkDGj98Ra-1S" +
         "2N77k17Fqxu8N84cEWWTyv4qW6ySj7GI7CYYhD8QZDTzMxXcImxAr_Y"
+    private const val DEFAULT_JAZOEST = "22291"
     private const val DEFAULT_DOC_ID = "27012969198380071"
 
-    // Live token state
+    // true -> 0 accounts without error/redirect is treated as FRESH (free)
+    // false -> 0 accounts without error/redirect is treated as UNKNOWN
+    var treatEmptyAsFree: Boolean = true
+
     private data class LiveTokens(
-        val lsd: String    = DEFAULT_LSD,
-        val cipher: String = DEFAULT_CIPHER,
-        val docId: String  = DEFAULT_DOC_ID
+        val lsd: String = DEFAULT_LSD,
+        val cipherText: String = DEFAULT_CIPHER_TEXT,
+        val docId: String = DEFAULT_DOC_ID,
+        val jazoest: String = DEFAULT_JAZOEST
     )
 
-    private val tokenLock = Mutex()
-    @Volatile private var liveTokens    = LiveTokens()
-    @Volatile private var lastRefreshAt = 0L
-
-    // In-memory CookieJar — datr auto-save হবে
+    private val liveTokens = AtomicReference(LiveTokens())
     private val cookieStore = ConcurrentHashMap<String, Cookie>()
+
+    @Volatile
+    private var lastRefreshMs: Long = 0L
+    private val refreshLock = Any()
+
     private val cookieJar = object : CookieJar {
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-            for (c in cookies) cookieStore[c.name] = c
+            for (c in cookies) {
+                cookieStore[c.name] = c
+            }
         }
-        override fun loadForRequest(url: HttpUrl): List<Cookie> =
-            cookieStore.values.filter { it.matches(url) }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> {
+            val now = System.currentTimeMillis()
+            return cookieStore.values.filter { it.expiresAt >= now }
+        }
     }
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
         .cookieJar(cookieJar)
         .followRedirects(true)
         .followSslRedirects(true)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
         .build()
 
+    // Checked status cache for instant UI rendering across recompositions
     val cachedResults = ConcurrentHashMap<String, PhoneItem>()
 
-    // ═══════════════════════════════════════════════════════════
-    //  PARSER
-    // ═══════════════════════════════════════════════════════════
+    // Optional cookie injection (e.g. from browser / cookies.json)
+    fun setCookies(cookiesMap: Map<String, String>, domain: String = ".facebook.com") {
+        for ((name, value) in cookiesMap) {
+            if (name.isNotBlank()) {
+                val cookie = Cookie.Builder()
+                    .name(name.trim())
+                    .value(value.trim())
+                    .domain(domain)
+                    .path("/")
+                    .build()
+                cookieStore[cookie.name] = cookie
+            }
+        }
+    }
+
+    fun clearCookies() {
+        cookieStore.clear()
+    }
+
+    // ইউজার যেভাবেই নম্বর নিক না কেন (কমা, স্পেস বা লাইন), তা থেকে সঠিক নম্বরগুলো আলাদা করার পার্সার
     fun parseNumbers(rawInput: String): List<String> {
         val seen = mutableSetOf<String>()
-        val out  = mutableListOf<String>()
-        val m = Pattern.compile("\\d+").matcher(rawInput)
-        while (m.find()) {
-            val d = m.group()
-            if (d.length >= 7 && seen.add(d)) out.add(d)
+        val out = mutableListOf<String>()
+        val matcher = Pattern.compile("\\d+").matcher(rawInput)
+        while (matcher.find()) {
+            val d = matcher.group()
+            if (d.length >= 7 && !seen.contains(d)) {
+                seen.add(d)
+                out.add(d)
+            }
         }
+        // সর্বোচ্চ ১০টি নম্বর ফিল্টার করা (১-১০টি)
         return out.take(10)
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  LIVE TOKEN FETCH — Python fetch_live_tokens() এর পোর্ট
-    // ═══════════════════════════════════════════════════════════
-    private suspend fun fetchLiveTokens(force: Boolean = false): Boolean = tokenLock.withLock {
-        val now = System.currentTimeMillis()
-        if (!force && (now - lastRefreshAt) < 30_000L) return@withLock false
+    data class CheckResult(
+        val status: String, // "free", "taken", "unknown", "error", "auth"
+        val tagType: PhoneItem.TagType,
+        val description: String,
+        val rawJson: String? = null
+    )
 
-        return@withLock try {
+    // GET /login/identify/ -> refresh lsd, cipher_text, doc_id, jazoest (+ session cookies like datr)
+    fun refreshLiveTokens(force: Boolean = false): Boolean {
+        synchronized(refreshLock) {
+            val now = System.currentTimeMillis()
+            if (!force && (now - lastRefreshMs) < 10_000L) {
+                return false
+            }
+            lastRefreshMs = now
+        }
+
+        return try {
             val req = Request.Builder()
                 .url(IDENTIFY_URL)
                 .get()
-                .addHeader("User-Agent", UA)
-                .addHeader("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .addHeader(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+                )
                 .addHeader("Accept-Language", "en-US,en;q=0.9")
                 .build()
 
-            val resp = client.newCall(req).execute()
-            if (!resp.isSuccessful) return@withLock false
-            val html = resp.body?.string() ?: return@withLock false
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return false
+                val html = resp.body?.string().orEmpty()
+                if (html.isEmpty()) return false
 
-            val lsd = Regex("\"LSD\",\\[\\],\\{\"token\":\"([^\"]+)\"")
-                .find(html)?.groupValues?.get(1)
+                val current = liveTokens.get()
 
-            val cipher = Regex("\"cipher_text\"\\s*:\\s*\"([^\"]+)\"")
-                .find(html)?.groupValues?.get(1)
-                ?: Regex("cipher_text\\s*:\\s*['\"]([^'\"]+)['\"]")
-                    .find(html)?.groupValues?.get(1)
+                val lsd = Regex("\"LSD\",\\[\\],\\{\"token\":\"([^\"]+)\"").find(html)?.groupValues?.get(1)
+                    ?: current.lsd
 
-            val docId = Regex("\"doc_id\"\\s*:\\s*\"(\\d+)\"")
-                .find(html)?.groupValues?.get(1)
-                ?: Regex("\"docID\"\\s*:\\s*\"(\\d+)\"")
-                    .find(html)?.groupValues?.get(1)
-                ?: Regex("\"doc_id\"\\s*:\\s*(\\d+)")
-                    .find(html)?.groupValues?.get(1)
+                val cipher = listOf(
+                    Regex("\"cipher_text\"\\s*:\\s*\"([^\"]+)\""),
+                    Regex("cipher_text\\s*:\\s*['\"]([^'\"]+)['\"]")
+                ).firstNotNullOfOrNull { it.find(html)?.groupValues?.get(1) }
+                    ?: current.cipherText
 
-            liveTokens = LiveTokens(
-                lsd    = lsd    ?: liveTokens.lsd,
-                cipher = cipher ?: liveTokens.cipher,
-                docId  = docId  ?: liveTokens.docId
-            )
-            lastRefreshAt = System.currentTimeMillis()
-            true
+                val docId = listOf(
+                    Regex("\"doc_id\"\\s*:\\s*\"(\\d+)\""),
+                    Regex("\"docID\"\\s*:\\s*\"(\\d+)\""),
+                    Regex("\"doc_id\"\\s*:\\s*(\\d+)")
+                ).firstNotNullOfOrNull { it.find(html)?.groupValues?.get(1) }
+                    ?: current.docId
+
+                val jazoest = Regex("name=\"jazoest\"\\s+value=\"(\\d+)\"").find(html)?.groupValues?.get(1)
+                    ?: current.jazoest
+
+                liveTokens.set(
+                    LiveTokens(
+                        lsd = lsd,
+                        cipherText = cipher,
+                        docId = docId,
+                        jazoest = jazoest
+                    )
+                )
+                true
+            }
         } catch (_: Exception) {
             false
         }
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  PAYLOAD / HEADERS
-    // ═══════════════════════════════════════════════════════════
-    private fun computeJazoest(lsd: String): String {
-        var sum = 0
-        for (ch in lsd) sum += ch.code
-        return "2$sum"
-    }
+    // একটি নম্বর GraphQL login/identify ফ্লো দিয়ে চেক করার ফাংশন
+    fun checkSingleNumberDirect(phone: String): CheckResult {
+        val formattedPhone = if (phone.startsWith("+")) phone else "+$phone"
+        val tokens = liveTokens.get()
 
-    private fun buildHeaders(lsd: String): List<Pair<String, String>> = listOf(
-        "User-Agent"                  to UA,
-        "Accept-Encoding"             to "gzip, deflate",
-        "Content-Type"                to "application/x-www-form-urlencoded",
-        "sec-ch-ua-full-version-list" to "\"Chromium\";v=\"155.0.8059.43\", \"Not(A:Brand\";v=\"24.0.0.0\"",
-        "sec-ch-ua-platform"          to "\"Windows\"",
-        "x-fb-navigation-chain"       to "CAAFBAccountSearchRoot.react,comet.caa.account_recovery.account_search,via_cold_start,1792144816098,553013,,,",
-        "sec-ch-ua"                   to "\"Chromium\";v=\"155\", \"Not(A:Brand\";v=\"24\"",
-        "x-fb-friendly-name"          to "CAAFBAccountSearchViewQuery",
-        "sec-ch-ua-mobile"            to "?0",
-        "sec-ch-ua-model"             to "\"itel S665L\"",
-        "x-asbd-id"                   to "359341",
-        "x-fb-lsd"                    to lsd,
-        "sec-ch-prefers-color-scheme" to "light",
-        "sec-ch-ua-platform-version"  to "\"12.0.0\"",
-        "origin"                      to "https://www.facebook.com",
-        "x-requested-with"            to "mark.via.gp",
-        "sec-fetch-site"              to "same-origin",
-        "sec-fetch-mode"              to "cors",
-        "sec-fetch-dest"              to "empty",
-        "referer"                     to "https://www.facebook.com/login/identify/",
-        "accept-language"             to "en-US,en;q=0.9,my-MM;q=0.8,my;q=0.7,fr-FR;q=0.6,fr;q=0.5",
-        "priority"                    to "u=1, i"
-    )
-
-    private fun buildPayload(phone: String, t: LiveTokens): FormBody {
-        val variables = JSONObject().apply {
-            put("params", JSONObject().apply {
-                put("cipher_text",      t.cipher)
-                put("context",          "recover")
-                put("event_request_id", UUID.randomUUID().toString())
-                put("friend_name",      "")
-                put("search_query",     phone)
-                put("waterfall_id",     UUID.randomUUID().toString())
-            })
+        val variablesObj = JSONObject().apply {
+            put(
+                "params",
+                JSONObject().apply {
+                    put("cipher_text", tokens.cipherText)
+                    put("context", "recover")
+                    put("event_request_id", UUID.randomUUID().toString())
+                    put("friend_name", "")
+                    put("search_query", formattedPhone)
+                    put("waterfall_id", UUID.randomUUID().toString())
+                }
+            )
         }
-        val spinT = (System.currentTimeMillis() / 1000L).toString()
 
-        return FormBody.Builder()
-            .add("av", "0").add("__aaid", "0").add("__user", "0")
-            .add("__a", "1").add("__req", "5")
+        val formBody = FormBody.Builder()
+            .add("av", "0")
+            .add("__aaid", "0")
+            .add("__user", "0")
+            .add("__a", "1")
+            .add("__req", "5")
             .add("__hs", "20742.HYP:comet_loggedout_pkg.2.1...0")
-            .add("dpr", "2").add("__ccg", "EXCELLENT")
+            .add("dpr", "2")
+            .add("__ccg", "EXCELLENT")
             .add("__rev", "1050579926")
             .add("__s", "o3r701:e35cp2:a8v994")
             .add("__hsi", "7697203363611462860")
@@ -204,204 +228,224 @@ object VirtualNumberChecker {
             .add("__hblp", "0dS0jS0Ao1ckU31wgp83JwfK360PVo2-wdu0Bonwr814Eqwg83Vw1460nS0vW0o62q0QU1O81wobUG2q1axe0vK0Fo6m0oS4U2Bw")
             .add("__sjsp", "gebYuwD4onpaMgwgo2Xo1-82SgC2a24w")
             .add("__comet_req", "15")
-            .add("lsd",      t.lsd)
-            .add("jazoest",  computeJazoest(t.lsd))
+            .add("lsd", tokens.lsd)
+            .add("jazoest", tokens.jazoest)
             .add("__spin_r", "1050579926")
             .add("__spin_b", "trunk")
-            .add("__spin_t", spinT)
-            .add("__crn",    "comet.fbweb.CometCAAAccountSearchRoute")
+            .add("__spin_t", (System.currentTimeMillis() / 1000L).toString())
+            .add("__crn", "comet.fbweb.CometCAAAccountSearchRoute")
             .add("qpl_active_flow_ids", "516759801")
             .add("fb_api_caller_class", "RelayModern")
             .add("fb_api_req_friendly_name", "CAAFBAccountSearchViewQuery")
             .add("server_timestamps", "true")
-            .add("variables", variables.toString())
-            .add("doc_id",    t.docId)
+            .add("variables", variablesObj.toString())
+            .add("doc_id", tokens.docId)
             .add("fb_api_analytics_tags", "[\"qpl_active_flow_ids=516759801\"]")
             .build()
-    }
 
-    // ═══════════════════════════════════════════════════════════
-    //  RESULT
-    // ═══════════════════════════════════════════════════════════
-    data class CheckResult(
-        val status: String,
-        val tagType: PhoneItem.TagType,
-        val description: String
-    )
+        val request = Request.Builder()
+            .url(GRAPHQL_URL)
+            .post(formBody)
+            .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36")
+            .addHeader("Content-Type", "application/x-www-form-urlencoded")
+            .addHeader("sec-ch-ua-full-version-list", "\"Chromium\";v=\"155.0.8059.43\", \"Not(A:Brand\";v=\"24.0.0.0\"")
+            .addHeader("sec-ch-ua-platform", "\"Windows\"")
+            .addHeader("x-fb-navigation-chain", "CAAFBAccountSearchRoot.react,comet.caa.account_recovery.account_search,via_cold_start,1792144816098,553013,,,")
+            .addHeader("sec-ch-ua", "\"Chromium\";v=\"155\", \"Not(A:Brand\";v=\"24\"")
+            .addHeader("x-fb-friendly-name", "CAAFBAccountSearchViewQuery")
+            .addHeader("sec-ch-ua-mobile", "?0")
+            .addHeader("sec-ch-ua-model", "\"itel S665L\"")
+            .addHeader("x-asbd-id", "359341")
+            .addHeader("x-fb-lsd", tokens.lsd)
+            .addHeader("sec-ch-prefers-color-scheme", "light")
+            .addHeader("sec-ch-ua-platform-version", "\"12.0.0\"")
+            .addHeader("origin", "https://www.facebook.com")
+            .addHeader("x-requested-with", "mark.via.gp")
+            .addHeader("sec-fetch-site", "same-origin")
+            .addHeader("sec-fetch-mode", "cors")
+            .addHeader("sec-fetch-dest", "empty")
+            .addHeader("referer", IDENTIFY_URL)
+            .addHeader("accept-language", "en-US,en;q=0.9,my-MM;q=0.8,my;q=0.7,fr-FR;q=0.6,fr;q=0.5")
+            .addHeader("priority", "u=1, i")
+            .build()
 
-    // ═══════════════════════════════════════════════════════════
-    //  CORE CHECK — Python v2 classification হুবহু
-    // ═══════════════════════════════════════════════════════════
-    private suspend fun checkNumberInternal(phone: String): CheckResult = withContext(Dispatchers.IO) {
-        val tokens    = liveTokens
-        val formatted = if (phone.startsWith("+")) phone else "+$phone"
+        return try {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return@use CheckResult("error", PhoneItem.TagType.ERROR, "HTTP ${response.code}")
+                }
+                val responseString = response.body?.string()
+                    ?: return@use CheckResult("error", PhoneItem.TagType.ERROR, "Empty response")
 
-        try {
-            val builder = Request.Builder()
-                .url(GRAPHQL_URL)
-                .post(buildPayload(formatted, tokens))
-            for ((k, v) in buildHeaders(tokens.lsd)) builder.addHeader(k, v)
-
-            client.newCall(builder.build()).execute().use { resp ->
-                if (!resp.isSuccessful)
-                    return@withContext CheckResult("error", PhoneItem.TagType.ERROR, "HTTP ${resp.code}")
-
-                val body = resp.body?.string()
-                    ?: return@withContext CheckResult("error", PhoneItem.TagType.ERROR, "Empty response")
-
-                val json = try { JSONObject(body) } catch (_: Exception) {
-                    return@withContext CheckResult("error", PhoneItem.TagType.ERROR, "Bad JSON: ${body.take(60)}")
+                val json = try {
+                    JSONObject(responseString)
+                } catch (_: Exception) {
+                    return@use CheckResult("error", PhoneItem.TagType.ERROR, "badjson: ${responseString.take(60)}")
                 }
 
-                // Top-level GraphQL errors
+                // 1. Top-level GraphQL errors
                 val gerrs = json.optJSONArray("errors")
                 if (gerrs != null && gerrs.length() > 0) {
-                    val parts = (0 until gerrs.length()).map { i ->
-                        val e = gerrs.optJSONObject(i)
-                        if (e != null) "[${e.optString("code", "?")}] ${e.optString("message", "")}"
-                        else gerrs.optString(i)
+                    val parts = mutableListOf<String>()
+                    for (i in 0 until gerrs.length()) {
+                        val item = gerrs.opt(i)
+                        if (item is JSONObject) {
+                            val code = item.opt("code") ?: "?"
+                            val message = item.optString("message", "")
+                            parts.add("[$code] $message")
+                        } else if (item != null) {
+                            parts.add(item.toString())
+                        }
                     }
-                    val msg = parts.joinToString(" | ")
+                    val msg = parts.joinToString(" | ").trim()
                     val low = msg.lowercase()
                     val isAuth = listOf(
-                        "logged in", "log in", "login", "session", "checkpoint",
-                        "consent", "invalid token", "expired", "auth"
-                    ).any { it in low }
-                    return@withContext if (isAuth)
-                        CheckResult("auth", PhoneItem.TagType.AUTH, msg.take(150))
-                    else
-                        CheckResult("error", PhoneItem.TagType.ERROR, "gql: ${msg.take(140)}")
+                        "logged in", "log in", "login", "session",
+                        "checkpoint", "consent", "invalid token", "expired", "auth"
+                    ).any { low.contains(it) }
+
+                    return@use if (isAuth) {
+                        CheckResult("auth", PhoneItem.TagType.AUTH, msg.take(150), responseString.take(2000))
+                    } else {
+                        CheckResult("error", PhoneItem.TagType.ERROR, "gql: ${msg.take(140)}", responseString.take(2000))
+                    }
                 }
 
-                // Normal data
-                val search = json.optJSONObject("data")
-                    ?.optJSONObject("caa_ar_fb_account_search")
-                    ?: return@withContext CheckResult(
-                        "unknown", PhoneItem.TagType.UNKNOWN, "empty graphql data"
-                    )
+                // 2. Normal GraphQL data
+                val data = json.optJSONObject("data")
+                val search = data?.optJSONObject("caa_ar_fb_account_search")
+                if (search == null) {
+                    return@use CheckResult("unknown", PhoneItem.TagType.UNKNOWN, "empty graphql data", responseString.take(2000))
+                }
 
                 val accounts = search.optJSONArray("accounts")
-                val desc = search.optJSONObject("error_content")
-                    ?.optString("description", "")?.trim() ?: ""
+                val errObj = search.optJSONObject("error_content")
+                val desc = errObj?.optString("description", "")?.trim().orEmpty()
+                val redirectUri = search.optString("redirect_uri", "").trim()
 
-                if ((accounts?.length() ?: 0) > 0) {
-                    return@withContext CheckResult(
-                        "taken", PhoneItem.TagType.TAKEN,
-                        "${accounts!!.length()} account(s)"
-                    )
+                val accountCount = accounts?.length() ?: 0
+                if (accountCount > 0) {
+                    return@use CheckResult("taken", PhoneItem.TagType.TAKEN, "$accountCount account(s)")
+                }
+
+                if (desc.isEmpty() && redirectUri.isEmpty()) {
+                    return@use if (treatEmptyAsFree) {
+                        CheckResult("free", PhoneItem.TagType.FRESH, "0 accounts (no error)")
+                    } else {
+                        CheckResult("unknown", PhoneItem.TagType.UNKNOWN, "0 accounts (no error)", responseString.take(2000))
+                    }
                 }
 
                 val dlow = desc.lowercase()
-                if ("no account found" in dlow || "no results" in dlow ||
-                    "couldn't find" in dlow  || "could not find" in dlow) {
-                    return@withContext CheckResult(
-                        "free", PhoneItem.TagType.FRESH,
-                        desc.ifEmpty { "No account found" }
-                    )
+                val freeHints = listOf(
+                    "no account", "no results", "couldn't find", "could not find",
+                    "not found", "doesn't match", "does not match", "no matching"
+                )
+                if (freeHints.any { dlow.contains(it) }) {
+                    return@use CheckResult("free", PhoneItem.TagType.FRESH, desc)
                 }
 
-                // Python v2 fix: desc থাকলেও TAKEN নয় → UNKNOWN
+                val rateHints = listOf(
+                    "too many", "try again later", "rate limit",
+                    "temporarily blocked", "something went wrong"
+                )
+                if (rateHints.any { dlow.contains(it) }) {
+                    return@use CheckResult("error", PhoneItem.TagType.ERROR, "ratelimit: ${desc.take(100)}", responseString.take(2000))
+                }
+
                 if (desc.isNotEmpty()) {
-                    return@withContext CheckResult(
-                        "unknown", PhoneItem.TagType.UNKNOWN, desc.take(120)
-                    )
+                    return@use CheckResult("unknown", PhoneItem.TagType.UNKNOWN, desc.take(120), responseString.take(2000))
                 }
 
-                CheckResult("unknown", PhoneItem.TagType.UNKNOWN, "empty result")
+                CheckResult("unknown", PhoneItem.TagType.UNKNOWN, "empty result", responseString.take(2000))
             }
         } catch (e: Exception) {
-            CheckResult("error", PhoneItem.TagType.ERROR, "net: ${e.message?.take(100) ?: "unknown"}")
+            CheckResult("error", PhoneItem.TagType.ERROR, "net: ${(e.message ?: "Network error").take(100)}")
         }
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  AUTH-AWARE RETRY (Python process_one এর মতো)
-    // ═══════════════════════════════════════════════════════════
-    private suspend fun checkWithRetry(phone: String): CheckResult {
-        var result      = checkNumberInternal(phone)
-        var authRetried = false
-        var attempts    = 0
-        while (true) {
-            attempts++
-            if (result.status == "auth" && !authRetried) {
-                fetchLiveTokens(force = false)
-                authRetried = true
-                result = checkNumberInternal(phone)
-                continue
-            }
-            if (result.status in listOf("free", "taken", "unknown", "auth")) break
-            if (attempts > 1) break
-            delay(1_500L)
-            result = checkNumberInternal(phone)
+    private fun evaluateNumberWithRefresh(formattedNum: String): CheckResult {
+        var res = checkSingleNumberDirect(formattedNum)
+        if (res.tagType == PhoneItem.TagType.AUTH) {
+            refreshLiveTokens(force = true)
+            res = checkSingleNumberDirect(formattedNum)
+        } else if (res.tagType == PhoneItem.TagType.ERROR) {
+            Thread.sleep(1500L)
+            res = checkSingleNumberDirect(formattedNum)
         }
-        return result
+        return res
     }
 
-    private fun mapTag(r: CheckResult): Pair<String, PhoneItem.TagType> = when (r.tagType) {
-        PhoneItem.TagType.FRESH   -> "Fresh (Free)" to PhoneItem.TagType.FRESH
-        PhoneItem.TagType.TAKEN   -> "Taken (Used)" to PhoneItem.TagType.TAKEN
-        PhoneItem.TagType.UNKNOWN -> "Unknown"      to PhoneItem.TagType.UNKNOWN
-        PhoneItem.TagType.AUTH    -> "Auth Error"   to PhoneItem.TagType.AUTH
-        else                      -> "Error"        to PhoneItem.TagType.ERROR
+    fun checkSingleNumber(phone: String): String {
+        val formattedNum = if (phone.startsWith("+")) phone else "+$phone"
+        val res = evaluateNumberWithRefresh(formattedNum)
+        return when (res.tagType) {
+            PhoneItem.TagType.FRESH -> "fresh"
+            PhoneItem.TagType.TAKEN -> "taken"
+            PhoneItem.TagType.UNKNOWN -> "unknown"
+            PhoneItem.TagType.AUTH -> "auth"
+            else -> "error"
+        }
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  PUBLIC APIs
-    // ═══════════════════════════════════════════════════════════
-
-    /** Splash/Init-এ একবার কল করুন। */
-    suspend fun initialize(): Boolean = withContext(Dispatchers.IO) {
-        fetchLiveTokens(force = true)
+    private fun mapTagPair(result: CheckResult): Pair<String, PhoneItem.TagType> {
+        return when (result.tagType) {
+            PhoneItem.TagType.FRESH -> Pair("Fresh (Free)", PhoneItem.TagType.FRESH)
+            PhoneItem.TagType.TAKEN -> Pair("Taken (Used)", PhoneItem.TagType.TAKEN)
+            PhoneItem.TagType.UNKNOWN -> Pair("Unknown", PhoneItem.TagType.UNKNOWN)
+            PhoneItem.TagType.AUTH -> Pair("Auth Error", PhoneItem.TagType.AUTH)
+            else -> Pair("Error", PhoneItem.TagType.ERROR)
+        }
     }
 
-    suspend fun checkNumberTag(phone: String): Pair<String, PhoneItem.TagType> =
-        withContext(Dispatchers.IO) {
-            val formatted = if (phone.startsWith("+")) phone else "+$phone"
-            val result = checkWithRetry(formatted)
-            val pair   = mapTag(result)
-            val clean  = phone.replace("[^0-9]".toRegex(), "")
-            cachedResults[clean] = PhoneItem(formatted, pair.first, pair.second, result.description)
-            pair
+    // একটি নম্বরের ট্যাগ ও স্ট্যাটাস অ্যাসিনক্রোনাসলি রিটার্ন করার হেল্পার
+    suspend fun checkNumberTag(phone: String): Pair<String, PhoneItem.TagType> = withContext(Dispatchers.IO) {
+        val formattedNum = if (phone.startsWith("+")) phone else "+$phone"
+        if (liveTokens.get().lsd.isBlank()) {
+            refreshLiveTokens(force = false)
         }
 
+        val result = evaluateNumberWithRefresh(formattedNum)
+        val tagPair = mapTagPair(result)
+        val cleanDigits = phone.replace("[^0-9]".toRegex(), "")
+        cachedResults[cleanDigits] = PhoneItem(formattedNum, tagPair.first, tagPair.second, result.description)
+        tagPair
+    }
+
+    // একসাথে ১-১০টি নম্বর চেক করার ব্যাচ প্রসেসর
     suspend fun processVirtualNumbers(
         rawNumbersInput: String,
         onProgress: (Int, Int, PhoneItem) -> Unit,
         onFinished: (List<PhoneItem>) -> Unit
     ) = withContext(Dispatchers.IO) {
-        if (lastRefreshAt == 0L) fetchLiveTokens(force = true)
+        // শুরুতে login/identify থেকে লাইভ টোকেন ও datr কুকি ফেচ করা
+        refreshLiveTokens(force = true)
 
         val numbers = parseNumbers(rawNumbersInput)
-        val checked = mutableListOf<PhoneItem>()
-        val total   = numbers.size
+        val checkedList = mutableListOf<PhoneItem>()
+        val total = numbers.size
 
-        for ((i, num) in numbers.withIndex()) {
-            val formatted = if (num.startsWith("+")) num else "+$num"
-            val result    = checkWithRetry(formatted)
-            val (statusText, tagType) = mapTag(result)
+        for ((index, num) in numbers.withIndex()) {
+            val formattedNum = if (num.startsWith("+")) num else "+$num"
+            val result = evaluateNumberWithRefresh(formattedNum)
 
-            val item  = PhoneItem(formatted, statusText, tagType, result.description)
-            val clean = num.replace("[^0-9]".toRegex(), "")
-            cachedResults[clean] = item
-            checked.add(item)
+            val (statusText, tagType) = mapTagPair(result)
+            val item = PhoneItem(formattedNum, statusText, tagType, result.description)
+            val cleanDigits = num.replace("[^0-9]".toRegex(), "")
+            cachedResults[cleanDigits] = item
+            checkedList.add(item)
 
-            withContext(Dispatchers.Main) { onProgress(i + 1, total, item) }
-            if (i < total - 1) delay(400L)
+            withContext(Dispatchers.Main) {
+                onProgress(index + 1, total, item)
+            }
+
+            if (index < total - 1) {
+                delay(400L)
+            }
         }
 
-        withContext(Dispatchers.Main) { onFinished(checked) }
-    }
-
-    // ── Legacy blocking (background thread থেকে কল করুন) ──
-    @Deprecated("Use checkNumberTag (suspend)")
-    fun checkSingleNumberDirect(phone: String): CheckResult =
-        runBlocking { checkNumberInternal(phone) }
-
-    @Deprecated("Use checkNumberTag (suspend)")
-    fun checkSingleNumber(phone: String): String = when (checkSingleNumberDirect(phone).tagType) {
-        PhoneItem.TagType.FRESH   -> "fresh"
-        PhoneItem.TagType.TAKEN   -> "taken"
-        PhoneItem.TagType.UNKNOWN -> "unknown"
-        else                      -> "error"
+        withContext(Dispatchers.Main) {
+            onFinished(checkedList)
+        }
     }
 }
